@@ -1,0 +1,175 @@
+# CI de jotaduo2-eng/jotaduo-atendimento-twenty. Este repositório guarda só este workflow: o código testado é baixado do repositório
+# de origem, no commit informado, com um token de curta duração do GitHub App 5895369, e o resultado volta para
+# aquele commit como check run "ci-publico", publicado pelo mesmo App. Gerado por node .agent-kit/kit.mjs ci-espelho.
+#
+# A chave do App só existe nos jobs "start", "fetch" e "report", que não executam nada do commit. O job que executa
+# o código recebe os arquivos por artefato e só o token de leitura do registro do fork (ambiente "teste"), de que o
+# install precisa; a chave do App não chega a ele. O artefato fica visível neste repositório público por um dia.
+name: ci
+run-name: ci ${{ inputs.sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Commit do repositório de origem (40 caracteres hexadecimais)
+        required: true
+permissions: {}
+env:
+  SOURCE_OWNER: "jotaduo2-eng"
+  SOURCE_REPO: "jotaduo-atendimento-twenty"
+  APP_ID: 5895369
+jobs:
+  # Abre o check "ci-publico" como em andamento. Não baixa nem executa o código.
+  start:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ci
+    outputs:
+      check: ${{ steps.check.outputs.id }}
+    steps:
+      - name: Conferir o commit informado
+        env:
+          SHA: ${{ inputs.sha }}
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "sha inválido"; exit 1; }'
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app
+        with:
+          app-id: ${{ env.APP_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          owner: ${{ env.SOURCE_OWNER }}
+          repositories: ${{ env.SOURCE_REPO }}
+          permission-checks: write
+      - name: Abrir o check run
+        id: check
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SHA: ${{ inputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          id="$(gh api "repos/$SOURCE_OWNER/$SOURCE_REPO/check-runs" \
+            -f name=ci-publico -f head_sha="$SHA" -f status=in_progress -f details_url="$RUN_URL" \
+            -f "output[title]=Testes" \
+            -f "output[summary]=Em andamento." --jq .id)"
+          [[ "$id" =~ ^[0-9]+$ ]] || { echo "resposta sem id do check"; exit 1; }
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+  # Único job que lê o repositório de origem. Não executa nada do que baixa.
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ci
+    steps:
+      - name: Conferir o commit informado
+        env:
+          SHA: ${{ inputs.sha }}
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "sha inválido"; exit 1; }'
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app
+        with:
+          app-id: ${{ env.APP_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          owner: ${{ env.SOURCE_OWNER }}
+          repositories: ${{ env.SOURCE_REPO }}
+          permission-contents: read
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.SOURCE_OWNER }}/${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.sha }}
+          token: ${{ steps.app.outputs.token }}
+          persist-credentials: false
+          path: src
+          # Tudo o que --incluir listou, menos os segredos comuns em qualquer pasta: o artefato é público.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /packages
+            !.env*
+            !*.pem
+            !*.key
+            !*.p12
+            !id_rsa*
+      # O upload segue links: um link no commit levaria arquivos do runner, ou o .git, para o artefato público.
+      - name: Recusar link simbólico no commit
+        run: '[ -z "$(find src -path src/.git -prune -o -type l -print)" ] || { echo "link simbólico no commit"; exit 1; }'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fonte
+          retention-days: 1
+          include-hidden-files: true
+          if-no-files-found: error
+          path: |
+            src/
+            !src/.git/
+  # Executa o código do commit. Só o token de leitura do registro do fork (ambiente "teste"), de que o install
+  # precisa; a chave do App continua confinada ao ambiente "ci", que este job não declara.
+  test:
+    needs: fetch
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: teste
+    env:
+      NPM_JOTADUO_TOKEN: ${{ secrets.NPM_JOTADUO_TOKEN }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: fonte
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      # O artefato não traz o .git; há ferramentas que esperam rodar dentro de um repositório.
+      - run: |
+          git config --global user.name "ci"
+          git config --global user.email "ci@users.noreply.github.com"
+          git init -q && git add -A && git commit -q -m "ci"
+      - shell: bash
+        run: |
+          corepack enable && for p in jotaduo-atendimento jotaduo-cobranca jotaduo-sites; do (cd "packages/$p" && yarn install --immutable && yarn typecheck && yarn lint && yarn test:unit) || exit 1; done
+  # Publica o resultado no commit do repositório de origem. Este job não baixa nem executa o código testado.
+  report:
+    needs: [start, fetch, test]
+    # Roda sempre, para o check aberto pelo "start" não ficar em andamento: cancelamento publica cancelled
+    # (que não satisfaz o check exigido) e falha em qualquer job publica failure.
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ci
+    steps:
+      - name: Conferir o commit informado
+        env:
+          SHA: ${{ inputs.sha }}
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "sha inválido"; exit 1; }'
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app
+        with:
+          app-id: ${{ env.APP_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          owner: ${{ env.SOURCE_OWNER }}
+          repositories: ${{ env.SOURCE_REPO }}
+          permission-checks: write
+      - name: Publicar o check run
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SHA: ${{ inputs.sha }}
+          OK: ${{ needs.fetch.result == 'success' && needs.test.result == 'success' }}
+          CANCELLED: ${{ contains(needs.*.result, 'cancelled') }}
+          CHECK: ${{ needs.start.outputs.check }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SUMMARY: "testes: ${{ needs.test.result }}"
+        run: |
+          conclusion=failure
+          [ "$CANCELLED" = "true" ] && conclusion=cancelled
+          [ "$OK" = "true" ] && conclusion=success
+          # Conclui o check aberto pelo "start"; se ele não abriu, cria um já concluído.
+          # O head_sha só existe na criação: a atualização não muda o commit do check.
+          target=(-X POST "repos/$SOURCE_OWNER/$SOURCE_REPO/check-runs" -f head_sha="$SHA")
+          if [[ "$CHECK" =~ ^[0-9]+$ ]]; then target=(-X PATCH "repos/$SOURCE_OWNER/$SOURCE_REPO/check-runs/$CHECK"); fi
+          # Até 3 tentativas: um erro passageiro da API deixaria o check aberto pelo "start" em andamento.
+          for try in 1 2 3; do
+            gh api "${target[@]}" \
+              -f name=ci-publico -f status=completed -f conclusion="$conclusion" \
+              -f details_url="$RUN_URL" \
+              -f "output[title]=Testes" \
+              -f "output[summary]=$SUMMARY" > /dev/null && break
+            [ "$try" = 3 ] && { echo "não foi possível concluir o check ci-publico"; exit 1; }
+            sleep 10
+          done
+          echo "ci-publico: $conclusion em $SHA"
