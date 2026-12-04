@@ -49,8 +49,11 @@ jobs:
           # Um commit tem um check "ci-publico". Quando a execução repete o commit, o check que já
           # existe é reaproveitado em vez de criado outro: dois checks com o mesmo nome deixavam o
           # merge travado enquanto o novo estivesse em andamento, e o veredito antigo continuava valendo.
-          anterior="$(gh api "repos/$SOURCE_OWNER/$SOURCE_REPO/commits/$SHA/check-runs" \
-            --jq '[.check_runs[] | select(.name == "ci-publico")] | sort_by(.id) | last | .id // empty')"
+          # A busca pergunta ao servidor so pelos checks com esse nome: a primeira pagina da API
+          # traz os trinta mais recentes do commit, e o check que ja existia ficava de fora. Entre os
+          # que voltam, so aceita o publicado por este App: um check de outro App nao pode ser atualizado.
+          anterior="$(gh api "repos/$SOURCE_OWNER/$SOURCE_REPO/commits/$SHA/check-runs?check_name=ci-publico&filter=all&per_page=100" \
+            --jq "[.check_runs[] | select(.name == \"ci-publico\" and .app.id == $APP_ID)] | sort_by(.id) | last | .id // empty")"
           if [[ "$anterior" =~ ^[0-9]+$ ]]; then
             id="$anterior"
           else
@@ -86,7 +89,7 @@ jobs:
           token: ${{ steps.app.outputs.token }}
           persist-credentials: false
           path: src
-          # Tudo o que --incluir listou, menos os segredos comuns em qualquer pasta: o artefato é público.
+          # Tudo o que o .ci-espelho.json listou, menos os segredos comuns em qualquer pasta: o artefato é público.
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /packages
@@ -107,8 +110,7 @@ jobs:
           path: |
             src/
             !src/.git/
-  # Executa o código do commit. Só o token de leitura do registro do fork (ambiente "teste"), de que o install
-  # precisa; a chave do App continua confinada ao ambiente "ci", que este job não declara.
+  # Executa o código do commit: nenhum segredo aqui.
   test:
     needs: fetch
     runs-on: ubuntu-latest
@@ -125,7 +127,9 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       # O artefato não traz o .git; há ferramentas que esperam rodar dentro de um repositório.
-      - run: |
+      # shell: bash: o mesmo comando precisa do mesmo shell em qualquer runner.
+      - shell: bash
+        run: |
           git config --global user.name "ci"
           git config --global user.email "ci@users.noreply.github.com"
           git init -q && git add -A && git commit -q -m "ci"
